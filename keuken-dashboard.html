@@ -703,8 +703,12 @@
       <input id="cfg-city" type="text" placeholder="Schiedam" />
     </div>
     <div class="cfg-row">
-      <label>Google Agenda iCal URL(s) — meerdere met komma scheiden</label>
-      <input id="cfg-ical" type="text" placeholder="https://…ical…, https://…ical…" />
+      <label>Agenda Worker URL</label>
+      <input id="cfg-agenda-url" type="text" placeholder="https://….workers.dev" />
+    </div>
+    <div class="cfg-row">
+      <label>Agenda sleutel</label>
+      <input id="cfg-agenda-key" type="text" placeholder="KEY uit de Agenda Worker" />
     </div>
     <div class="cfg-row">
       <label>ntfy kanaal</label>
@@ -732,6 +736,8 @@
   </div>
 </div>
 
+<!-- ical.js: rekent herhalende afspraken (wekelijks, maandelijks, uitzonderingen) correct uit -->
+<script src="https://cdn.jsdelivr.net/npm/ical.js@1.5.0/build/ical.min.js"></script>
 <script>
 // ─── CONFIG ─────────────────────────────────────────────────────────
 const CFG_KEY = 'dashboard_cfg';
@@ -741,21 +747,15 @@ const DEFAULTS = {
   city:     'Schoonhoven',
   ntfy:     'keuken-chrashdash',
   hueIp:    '192.168.1.29',
-  hueToken: 'zWIxvCKj4OD-BHxUX32O5PVhfuaigmVTp45SJzMG',
-  ical:     'https://calendar.google.com/calendar/ical/rademakerpetera%40gmail.com/private-f99d0d51ffcb44129f8ee2a6ee3e901a/basic.ics,https://gemivasvg.aysist7.nl/ical/e5272043-fd47-4464-90f3-37348280d608/calendar.ics'
+  hueToken: 'zWIxvCKj4OD-BHxUX32O5PVhfuaigmVTp45SJzMG'
+  // Agenda-links staan als secret in de Agenda Worker, niet in deze openbare code
 };
 
 const saved = JSON.parse(localStorage.getItem(CFG_KEY) || '{}');
 // Samenvoegen: opgeslagen waarden hebben voorrang, maar lege waarden tellen niet
 let cfg = Object.assign({}, DEFAULTS);
 Object.keys(saved).forEach(k => { if (saved[k]) cfg[k] = saved[k]; });
-// iCal URLs: altijd alle URLs uit DEFAULTS meenemen, ook als er al iets opgeslagen is
-{
-  const savedUrls  = (saved.ical  || '').split(',').map(u => u.trim()).filter(Boolean);
-  const defaultUrls = DEFAULTS.ical.split(',').map(u => u.trim()).filter(Boolean);
-  const merged = [...new Set([...savedUrls, ...defaultUrls])];
-  cfg.ical = merged.join(',');
-}
+delete cfg.ical; // oude iCal-links opruimen; die staan nu in de Agenda Worker
 
 function saveLocalCfg() { localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); }
 // Meteen opslaan zodat het zeker staat
@@ -763,7 +763,8 @@ saveLocalCfg();
 
 function openConfig() {
   document.getElementById('cfg-city').value      = cfg.city     || '';
-  document.getElementById('cfg-ical').value      = cfg.ical     || '';
+  document.getElementById('cfg-agenda-url').value = cfg.agendaUrl || '';
+  document.getElementById('cfg-agenda-key').value = cfg.agendaKey || '';
   document.getElementById('cfg-ntfy').value      = cfg.ntfy     || '';
   document.getElementById('cfg-hue-ip').value    = cfg.hueIp    || '';
   document.getElementById('cfg-hue-token').value = cfg.hueToken || '';
@@ -774,7 +775,8 @@ function openConfig() {
 function closeConfig() { document.getElementById('config-panel').classList.remove('open'); }
 function saveConfig() {
   cfg.city     = document.getElementById('cfg-city').value.trim();
-  cfg.ical     = document.getElementById('cfg-ical').value.trim();
+  cfg.agendaUrl = document.getElementById('cfg-agenda-url').value.trim().replace(/\/+$/, '');
+  cfg.agendaKey = document.getElementById('cfg-agenda-key').value.trim();
   cfg.ntfy     = document.getElementById('cfg-ntfy').value.trim();
   cfg.hueIp    = document.getElementById('cfg-hue-ip').value.trim();
   cfg.hueToken = document.getElementById('cfg-hue-token').value.trim();
@@ -1689,7 +1691,59 @@ const COLORS = ['#4f8ef7','#34d399','#fbbf24','#f472b6','#b39dfa','#fb923c'];
 const DAYS_SHORT   = ['zo','ma','di','wo','do','vr','za'];
 const MONTHS_SHORT = ['jan','feb','mrt','apr','mei','jun','jul','aug','sep','okt','nov','dec'];
 
+// Volwaardige parser via ical.js: herhalingen, uitzonderingen, verplaatste keren en tijdzones.
+// Valt terug op de eenvoudige parser als ical.js niet geladen is.
 function parseIcal(text) {
+  if (typeof ICAL === 'undefined') return parseIcalSimple(text);
+  try {
+    const comp = new ICAL.Component(ICAL.parse(text));
+    comp.getAllSubcomponents('vtimezone').forEach(tz => { try { ICAL.TimezoneService.register(tz); } catch(e) {} });
+    const now  = new Date();
+    const from = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 7);
+    const to   = new Date(from); to.setDate(to.getDate() + 120);
+
+    const recurring = new Map(), singles = [], exceptions = [];
+    comp.getAllSubcomponents('vevent').forEach(v => {
+      const e = new ICAL.Event(v);
+      if (e.isRecurrenceException()) { exceptions.push(e); return; }
+      if ((v.getFirstPropertyValue('status') || '').toUpperCase() === 'CANCELLED') return;
+      if (e.isRecurring()) recurring.set(e.uid, e); else singles.push(e);
+    });
+    const cancelled = e => (e.component.getFirstPropertyValue('status') || '').toUpperCase() === 'CANCELLED';
+    exceptions.forEach(ex => {
+      const m = recurring.get(ex.uid);
+      if (m) m.relateException(ex); else if (!cancelled(ex)) singles.push(ex);
+    });
+
+    const events = [];
+    const add = (summary, startT, yearly) => {
+      if (!summary || !startT) return;
+      const looksLikeName = /^[\p{L} \-'\.]+$/u.test(summary) && summary.trim().includes(' ');
+      events.push({ summary, start: startT.toJSDate(), allDay: startT.isDate,
+        isBirthday: /verjaardag|jarig|birthday|bday/i.test(summary) || (yearly && looksLikeName) });
+    };
+    singles.forEach(e => add(e.summary, e.startDate, false));
+    recurring.forEach(e => {
+      const rr = e.component.getFirstPropertyValue('rrule');
+      const yearly = !!rr && String(rr.freq).toUpperCase() === 'YEARLY';
+      const it = e.iterator();
+      let next, guard = 0;
+      while ((next = it.next()) && guard++ < 20000) {
+        const d = next.toJSDate();
+        if (d > to) break;
+        if (d < from) continue;
+        const det = e.getOccurrenceDetails(next);
+        if (!cancelled(det.item)) add(det.item.summary, det.startDate, yearly);
+      }
+    });
+    return events.sort((a, b) => a.start - b.start);
+  } catch (err) {
+    console.warn('ical.js mislukt, eenvoudige parser gebruikt:', err);
+    return parseIcalSimple(text);
+  }
+}
+
+function parseIcalSimple(text) {
   const events = [];
   const now = new Date();
   const thisYear = now.getFullYear();
@@ -1939,10 +1993,38 @@ function getMadagascarHolidays(year) {
   ];
 }
 
+// Haalt alle agenda's op via de Agenda Worker. Lukt er één even niet, dan gebruiken we
+// de laatst opgehaalde versie daarvan (zolang het dashboard open staat).
+const agendaLastGood = {};
+async function agendaFetch(path) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  try {
+    const r = await fetch(`${cfg.agendaUrl}${path}?key=${encodeURIComponent(cfg.agendaKey)}`, { cache: 'no-store', signal: ctrl.signal });
+    if (r.status === 401) throw new Error('sleutel klopt niet');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.text();
+  } finally { clearTimeout(timer); }
+}
+async function loadAgendaFeeds() {
+  const { feeds } = JSON.parse(await agendaFetch('/'));
+  const events = [], missing = [];
+  await Promise.all(feeds.map(async (name, i) => {
+    try {
+      const text = await agendaFetch('/feed/' + (i + 1));
+      if (!text.includes('BEGIN:VCALENDAR')) throw new Error('geen iCal');
+      agendaLastGood[name] = text;
+    } catch(e) { console.warn('Agenda niet bereikbaar:', name, e); }
+    if (agendaLastGood[name]) events.push(...parseIcal(agendaLastGood[name]));
+    else missing.push(name);
+  }));
+  return { events, missing };
+}
+
 async function loadAgenda() {
   const list = document.getElementById('agenda-list');
-  if (!cfg.ical) {
-    list.innerHTML='<div class="no-msg">Geen agenda — voeg iCal URL toe via ⚙️</div>'; return;
+  if (!cfg.agendaUrl || !cfg.agendaKey) {
+    list.innerHTML='<div class="no-msg">Geen agenda — vul de Agenda Worker in via ⚙️</div>'; return;
   }
 
   // Toon cache meteen als die er is
@@ -1953,60 +2035,8 @@ async function loadAgenda() {
     list.innerHTML='<div class="no-msg">Agenda laden…</div>';
   }
   try {
-    // Ondersteuning voor meerdere iCal URLs, gescheiden door komma's
-    const urls = cfg.ical.split(',').map(u => u.trim()).filter(Boolean);
-
-    // Haal rooster + persoonlijke agenda op van lokale bestanden (via GitHub Action opgehaald,
-    // zodat CORS-proxies niet nodig zijn — die zijn te onbetrouwbaar gebleken)
-    const allEvents = [];
-    let persoonlijkOk = false;
-    try {
-      const rr = await fetch('rooster.ics?_t=' + Date.now(), { cache: 'no-store' });
-      if (rr.ok) { const rt = await rr.text(); allEvents.push(...parseIcal(rt)); }
-    } catch(e) {}
-    try {
-      const pr = await fetch('persoonlijk.ics?_t=' + Date.now(), { cache: 'no-store' });
-      if (pr.ok) {
-        const pt = await pr.text();
-        if (pt.includes('BEGIN:VCALENDAR')) { allEvents.push(...parseIcal(pt)); persoonlijkOk = true; }
-      }
-    } catch(e) {}
-
-    // Haal overige agenda's op via proxies
-    await Promise.all(urls.map(async icalUrl => {
-      if (icalUrl.includes('gemivasvg')) return; // wordt al via rooster.ics geladen
-      // Alleen overslaan als persoonlijk.ics daadwerkelijk is gelukt — anders blijft de
-      // proxy-fallback intact zodat er niets kapotgaat als dat bestand (nog) niet bestaat
-      if (persoonlijkOk && icalUrl.includes('rademakerpetera')) return;
-      try {
-        let text = null;
-        const encoded = encodeURIComponent(icalUrl);
-
-        // Probeer direct (werkt soms op lokaal netwerk / als CORS open staat)
-        const attempts = [
-          icalUrl,
-          `https://api.allorigins.win/raw?url=${encoded}`,
-          `https://corsproxy.io/?${encoded}`,
-          `https://api.codetabs.com/v1/proxy?quest=${encoded}`
-        ];
-
-        for (const url of attempts) {
-          try {
-            const ctrl = new AbortController();
-            const timer = setTimeout(() => ctrl.abort(), 8000);
-            const r = await fetch(url, { cache: 'no-store', signal: ctrl.signal });
-            clearTimeout(timer);
-            if (!r.ok) continue;
-            const body = await r.text();
-            // Valideer dat het daadwerkelijk iCal-data is
-            if (body.includes('BEGIN:VCALENDAR')) { text = body; break; }
-          } catch(e) {}
-        }
-        if (!text) { console.warn('Agenda niet bereikbaar:', icalUrl.slice(0,60)+'…'); return; }
-        const events = parseIcal(text);
-        allEvents.push(...events);
-      } catch(e) {}
-    }));
+    const { events: allEvents, missing } = await loadAgendaFeeds();
+    if (missing.length && cached) return; // onvolledig: laatst bekende agenda laten staan
 
     // Voeg Nederlandse feestdagen toe
     const now      = new Date();
@@ -2037,12 +2067,12 @@ async function loadAgenda() {
       return visibleUntil >= todayMid && d <= cutoff;
     });
 
-    cacheAgenda(upcoming);
+    if (!missing.length) cacheAgenda(upcoming);
     renderAgenda(upcoming);
   } catch(e) {
     // Bij fout: alleen foutmelding tonen als er geen cache was
     if (!cached) {
-      list.innerHTML='<div class="no-msg" style="font-size:12px">Agenda niet bereikbaar — controleer iCal URL in ⚙️</div>';
+      list.innerHTML='<div class="no-msg" style="font-size:12px">Agenda niet bereikbaar (' + (e.message || e) + ') — controleer de Agenda Worker in ⚙️</div>';
     }
   }
 }
